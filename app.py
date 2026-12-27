@@ -1,5 +1,7 @@
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 
@@ -7,6 +9,9 @@ PHOTO = "https://assets.science.nasa.gov/dynamicimage/assets/science/psd/solar/2
 URL = "https://ssd-api.jpl.nasa.gov/cad.api?dist-max=10LD"
 
 st.set_page_config(page_title="Asteroid Watch", page_icon="☄️", layout="wide")
+
+HORIZONS = "https://ssd.jpl.nasa.gov/api/horizons.api"
+MOON_KM = 384400  # one Moon-distance in km
 
 
 # The moving banner: a drawing made by code, not a real asteroid
@@ -134,7 +139,153 @@ def make_table(raw):
     return table
 
 
-# Draw the whole page, and redraw it every 5 minutes while it is open
+# Ask NASA's Horizons service where something is, as seen from the centre of Earth.
+# The answer is kept for 6 hours. x, y, z come back in Moon-distances.
+@st.cache_data(ttl=21600, show_spinner="Asking NASA for the 3D path...")
+def get_path(target, start, stop, steps):
+    question = {
+        "format": "json", "COMMAND": f"'{target}'", "OBJ_DATA": "'NO'", "MAKE_EPHEM": "'YES'",
+        "EPHEM_TYPE": "'VECTORS'", "CENTER": "'500@399'", "START_TIME": f"'{start}'", "STOP_TIME": f"'{stop}'",
+        "STEP_SIZE": f"'{steps}'", "VEC_TABLE": "'1'", "OUT_UNITS": "'KM-S'", "CSV_FORMAT": "'YES'",
+    }
+    answer = requests.get(HORIZONS, params=question, timeout=30)
+    answer.raise_for_status()
+    text = answer.json().get("result", "")
+    if "$$SOE" not in text:
+        raise ValueError("NASA has no path for this asteroid")
+    lines = text.split("$$SOE")[1].split("$$EOE")[0].strip().splitlines()
+    rows = [[float(value) for value in (line.split(",")[0], *line.split(",")[2:5])] for line in lines]
+    data = np.array(rows)
+    return data[:, 0], data[:, 1:] / MOON_KM
+
+
+def line3d(points, **style):
+    return go.Scatter3d(x=points[:, 0], y=points[:, 1], z=points[:, 2], **style)
+
+
+# Build the 3D picture: Earth, the Moon's orbit and one asteroid's path
+def make_orbit(flyby):
+    name, when = flyby["Asteroid"], flyby["Lahore time"] - pd.Timedelta(hours=5)
+    distance = flyby["Moon-distances"]
+    days = max(5, 1.2 * distance) * MOON_KM / flyby["Speed km/s"] / 86400
+    days = min(max(days, 1.5), 6)
+    write = lambda moment: moment.strftime("%Y-%b-%d %H:%M")
+    target = f"{name};" if name.isdigit() else f"DES={name};"
+    steps = 60
+    times, rock = get_path(target, write(when - pd.Timedelta(days=days)), write(when + pd.Timedelta(days=days)), steps)
+    moon_times, orbit = get_path("301", write(when - pd.Timedelta(days=14)), write(when + pd.Timedelta(days=14)), 168)
+    moon = np.column_stack([np.interp(times, moon_times, orbit[:, k]) for k in range(3)])
+    middle = steps // 2  # the moment of closest approach
+    one_orbit = orbit[:165]  # about 27.3 days, once around
+
+    reach = 1.25 * max(distance, 1.3)
+    chart = go.Figure()
+
+    # Faint rings, flat in the plane of Earth's path around the Sun
+    angle = np.linspace(0, 2 * np.pi, 120)
+    gap = 1 if reach < 4 else 2
+    for ring in np.arange(gap, reach, gap):
+        flat = np.column_stack([ring * np.cos(angle), ring * np.sin(angle), 0 * angle])
+        chart.add_trace(line3d(flat, mode="lines", line=dict(color="#26314f", width=2), hoverinfo="skip", showlegend=False))
+
+    chart.add_trace(line3d(one_orbit, mode="lines", line=dict(color="#aeb8cc", width=4), name="Moon's orbit", hoverinfo="name"))
+    chart.add_trace(line3d(rock, mode="lines", line=dict(color="#ffa733", width=5), name=f"Path of {name}", hoverinfo="name"))
+    chart.add_trace(line3d(
+        np.vstack([[0, 0, 0], rock[middle]]), mode="lines", line=dict(color="#7fd1ff", width=4, dash="dash"),
+        name=f"Closest: {distance} Moon-distances", hoverinfo="name",
+    ))
+
+    # Earth as a ball, drawn much bigger than its true size so it can be seen
+    ball = min(reach * 0.045, 0.3)
+    u, v = np.meshgrid(np.linspace(0, 2 * np.pi, 30), np.linspace(0, np.pi, 16))
+    chart.add_trace(go.Surface(
+        x=ball * np.cos(u) * np.sin(v), y=ball * np.sin(u) * np.sin(v), z=ball * np.cos(v),
+        surfacecolor=np.sin(v), colorscale=[[0, "#dff1ff"], [0.35, "#3b8fe0"], [1, "#1f63c4"]], showscale=False,
+        hoverinfo="skip", lighting=dict(ambient=0.6, diffuse=0.7),
+    ))
+    chart.add_trace(line3d(np.array([[0, 0, -ball]]), mode="text", text=["Earth"], textposition="bottom center", textfont=dict(color="#9fd0ff", size=14),
+                           hoverinfo="skip", showlegend=False))
+
+    # The two things that move
+    def movers(i):
+        return [
+            line3d(moon[i:i + 1], mode="markers+text", marker=dict(size=7, color="#e6e9f0"), text=["Moon"],
+                   textposition="top center", textfont=dict(color="#e6e9f0", size=13), hoverinfo="skip", showlegend=False),
+            line3d(rock[i:i + 1], mode="markers+text", marker=dict(size=8, color="#ffa733"), text=[name],
+                   textposition="top center", textfont=dict(color="#ffc470", size=14), hoverinfo="skip", showlegend=False),
+        ]
+
+    for trace in movers(middle):
+        chart.add_trace(trace)
+    last = len(chart.data)
+    labels = [(when + pd.Timedelta(days=days * (i / middle - 1), hours=5)).strftime("%d %b, %I:%M %p") for i in range(len(rock))]
+    chart.frames = [go.Frame(name=str(i), data=movers(i), traces=[last - 2, last - 1]) for i in range(len(rock))]
+
+    play = dict(frame=dict(duration=90, redraw=True), transition=dict(duration=0), fromcurrent=False, mode="immediate")
+    stop = dict(frame=dict(duration=0, redraw=False), mode="immediate")
+    jump = dict(frame=dict(duration=0, redraw=True), mode="immediate")
+    hidden = dict(visible=False, range=[-reach, reach])
+    chart.update_layout(
+        height=640, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="#05070f", font=dict(color="#d5dcec"),
+        legend=dict(x=0.02, y=0.98, bgcolor="rgba(5,7,15,0.6)", font=dict(color="#d5dcec", size=13)),
+        scene=dict(
+            xaxis=hidden, yaxis=hidden, zaxis=hidden, aspectmode="cube", bgcolor="#05070f",
+            camera=dict(eye=dict(x=0.95, y=-0.95, z=0.62), center=dict(x=0, y=0, z=-0.05)),
+        ),
+        updatemenus=[dict(
+            type="buttons", direction="left", x=0.02, y=0.03, xanchor="left", yanchor="bottom", pad=dict(b=80),
+            bgcolor="#1c2742", bordercolor="#4a5a85", font=dict(color="#ffffff"), showactive=False,
+            buttons=[dict(label="▶ Play", method="animate", args=[None, play]),
+                     dict(label="❚❚ Pause", method="animate", args=[[None], stop])],
+        )],
+        sliders=[dict(
+            active=middle, x=0.03, len=0.94, y=0.03, yanchor="bottom", pad=dict(t=0, b=0), ticklen=0, minorticklen=0,
+            font=dict(color="rgba(0,0,0,0)"), bgcolor="#33415f", bordercolor="#33415f",
+            currentvalue=dict(prefix="Lahore time: ", font=dict(color="#ffffff", size=14), xanchor="right"),
+            steps=[dict(label=labels[i], method="animate", args=[[str(i)], jump]) for i in range(len(rock))],
+        )],
+    )
+    return chart
+
+
+# The 3D section. It has its own redraw, so the 5-minute refresh does not interrupt the animation.
+@st.fragment
+def show_orbit():
+    try:
+        raw, _ = get_flybys()
+    except requests.RequestException:
+        return  # the message above already explains
+    if raw.empty:
+        return
+    table = make_table(raw).reset_index(drop=True)
+    now = pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None)
+
+    st.subheader("Watch it pass Earth in 3D")
+    names = list(table["Asteroid"])
+    first = min(int((table["Lahore time"] < now).sum()), len(names) - 1)  # the next one to pass
+    choice = st.selectbox("Choose an asteroid", names, index=first)
+    flyby = table[table["Asteroid"] == choice].iloc[0]
+    try:
+        chart = make_orbit(flyby)
+    except (requests.RequestException, ValueError):
+        st.warning("NASA's 3D service did not answer for this asteroid. Try another one, or come back in a few minutes.")
+        return
+    st.plotly_chart(chart, theme=None, key=f"orbit {choice}")
+    note = (
+        "Press Play to watch the flyby. Drag to turn the view, and scroll or pinch to zoom. "
+        "The paths and distances are to scale, from NASA/JPL Horizons. Earth, the Moon and the asteroid are drawn far too big, "
+        "or you could not see them. "
+        f"The faint flat rings are {1 if flyby['Moon-distances'] < 3.2 else 2} Moon-distance{'' if flyby['Moon-distances'] < 3.2 else 's'} apart. "
+    )
+    if flyby["Sure?"] == "Not yet":
+        note += (
+            f"The path of {choice} is only the best estimate: it could pass anywhere from "
+            f"{flyby['Nearest']} to {flyby['Farthest']} Moon-distances away."
+        )
+    st.caption(note)
+
+
+# Draw the numbers and the chart, and redraw them every 5 minutes while the page is open
 @st.fragment(run_every="5m")
 def show_page():
     st.write("Asteroids passing within 10 Moon-distances of Earth in the next 60 days.")
@@ -184,6 +335,17 @@ def show_page():
     chart.add_hline(y=1, line_dash="dash", annotation_text="Moon's distance")
     st.plotly_chart(chart)
 
+
+# The table, also redrawn every 5 minutes
+@st.fragment(run_every="5m")
+def show_table():
+    try:
+        raw, fetched = get_flybys()
+    except requests.RequestException:
+        return
+    if raw.empty:
+        return
+    table = make_table(raw)
     # The table from Step 3
     st.subheader("All flybys")
     st.dataframe(table, hide_index=True)
@@ -198,6 +360,8 @@ def show_page():
 
 st.iframe(BANNER, height=300)
 show_page()
+show_orbit()
+show_table()
 
 # A real photo at the bottom of the page
 st.subheader("What a real asteroid looks like")
