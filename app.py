@@ -38,60 +38,67 @@ def make_table(raw):
     return table
 
 
-st.title("☄️ Asteroid Watch")
-st.write("Asteroids passing within 10 Moon-distances of Earth in the next 60 days.")
+# Draw the whole page, and redraw it every 5 minutes while it is open
+@st.fragment(run_every="5m")
+def show_page():
+    st.title("☄️ Asteroid Watch")
+    st.write("Asteroids passing within 10 Moon-distances of Earth in the next 60 days.")
+    now = pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None)
+    st.caption(f"Page last refreshed: {now:%I:%M %p} Lahore time. It refreshes every 5 minutes while open.")
 
-try:
-    raw, fetched = get_flybys()
-except requests.RequestException:
-    st.error("NASA's service did not answer. Please try again in a few minutes.")
-    st.stop()
+    try:
+        raw, fetched = get_flybys()
+    except requests.RequestException:
+        st.error("NASA's service did not answer. Please try again in a few minutes.")
+        return
 
-if raw.empty:
-    st.info("NASA lists no flybys this close in the next 60 days.")
-    st.stop()
+    if raw.empty:
+        st.info("NASA lists no flybys this close in the next 60 days.")
+        return
 
-table = make_table(raw)
+    table = make_table(raw)
 
-# The headline numbers
-now = pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None)
-upcoming = table[table["Lahore time"] >= now].sort_values("Lahore time")
-closest = table.loc[table["Moon-distances"].idxmin()]
-biggest = table.loc[table["Size m"].idxmax()]
+    # The headline numbers
+    upcoming = table[table["Lahore time"] >= now].sort_values("Lahore time")
+    closest = table.loc[table["Moon-distances"].idxmin()]
+    biggest = table.loc[table["Size m"].idxmax()]
 
-a, b, c, d = st.columns(4)
-a.metric("Flybys listed", len(table))
-if not upcoming.empty:
-    b.metric("Next to pass", upcoming.iloc[0]["Asteroid"])
-    b.caption(upcoming.iloc[0]["Lahore time"].strftime("%d %b, %I:%M %p Lahore time"))
-c.metric("Closest", closest["Asteroid"])
-c.caption(f"{closest['Moon-distances']} Moon-distances")
-d.metric("Biggest", biggest["Asteroid"])
-d.caption(f"about {biggest['Size m']} m wide")
+    a, b, c, d = st.columns(4)
+    a.metric("Flybys listed", len(table))
+    if not upcoming.empty:
+        b.metric("Next to pass", upcoming.iloc[0]["Asteroid"])
+        b.caption(upcoming.iloc[0]["Lahore time"].strftime("%d %b, %I:%M %p Lahore time"))
+    c.metric("Closest", closest["Asteroid"])
+    c.caption(f"{closest['Moon-distances']} Moon-distances")
+    d.metric("Biggest", biggest["Asteroid"])
+    d.caption(f"about {biggest['Size m']} m wide")
 
-# The chart from Step 4
-chart = px.scatter(
-    table,
-    x="Lahore time",
-    y="Moon-distances",
-    size="Size m",
-    color="Sure?",
-    color_discrete_map={"Yes": "royalblue", "Not yet": "darkorange"},
-    hover_name="Asteroid",
-    hover_data=["Nearest", "Farthest", "Speed km/s"],
-    size_max=45,
-)
-chart.update_yaxes(range=[0, 11])
-chart.add_hline(y=1, line_dash="dash", annotation_text="Moon's distance")
-st.plotly_chart(chart)
+    # The chart from Step 4
+    chart = px.scatter(
+        table,
+        x="Lahore time",
+        y="Moon-distances",
+        size="Size m",
+        color="Sure?",
+        color_discrete_map={"Yes": "royalblue", "Not yet": "darkorange"},
+        hover_name="Asteroid",
+        hover_data=["Nearest", "Farthest", "Speed km/s"],
+        size_max=45,
+    )
+    chart.update_yaxes(range=[0, 11])
+    chart.add_hline(y=1, line_dash="dash", annotation_text="Moon's distance")
+    st.plotly_chart(chart)
 
-# The table from Step 3
-st.subheader("All flybys")
-st.dataframe(table, hide_index=True)
+    # The table from Step 3
+    st.subheader("All flybys")
+    st.dataframe(table, hide_index=True)
 
-st.caption(
-    f"Data: NASA/JPL close-approach service, fetched {fetched:%d %b %Y, %I:%M %p} Lahore time. "
-    "Positions are predictions from known orbits, not live sightings. "
-    "Sizes are rough estimates from brightness. 'Sure?' is this page's own rule, not NASA's: "
-    "'Yes' means the nearest and farthest estimates are under 1 Moon-distance apart."
-)
+    st.caption(
+        f"Data: NASA/JPL close-approach service, fetched {fetched:%d %b %Y, %I:%M %p} Lahore time. "
+        "Positions are predictions from known orbits, not live sightings. "
+        "Sizes are rough estimates from brightness. 'Sure?' is this page's own rule, not NASA's: "
+        "'Yes' means the nearest and farthest estimates are under 1 Moon-distance apart."
+    )
+
+
+show_page()
